@@ -1,0 +1,74 @@
+name: Publish ChequeDesk v2.2.0
+on:
+  workflow_dispatch:
+    inputs:
+      draft_id:
+        description: Numeric GitHub release ID of the uploaded v2.2.0 draft
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: chequedesk-release-v2.2.0
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'chequedesk/chequedesk-releases' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DRAFT_ID: ${{ inputs.draft_id }}
+      TAG: v2.2.0
+    steps:
+      - name: Pin the accepted Windows x64 assets
+        run: |
+          set -euo pipefail
+          [[ "$DRAFT_ID" =~ ^[0-9]+$ ]]
+          cat > expected.sha256 <<'EOF'
+          FCCA3D80E04AE9B04CC65F734960675AA20FD8F10A6CBA6AE1FD826E63468BF2  ChequeDesk_V2.2.0_Setup.exe
+          D853A0DE9681162A45DAEE0BF377DC1A5D8B3AFAEB8AE7407E9E303C4C2E4F4F  ChequeDesk_V2.2.0_Admin_Setup.exe
+          F072F3309CA7BF8FF50173AB55AA1AB241A0DBD838EBB35F27A29079FB4BBFF2  SHA256SUMS.txt
+          EOF
+
+      - name: Verify the draft and publish once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="repos/$GITHUB_REPOSITORY"
+          release="$base/releases/$DRAFT_ID"
+          gh api "$release" > draft.json
+          jq -e --arg tag "$TAG" --arg sha "$GITHUB_SHA" '
+            .tag_name == $tag and .target_commitish == $sha and
+            .prerelease == false and (.assets | length == 3) and
+            all(.assets[]; .state == "uploaded")' draft.json
+          while read -r hash file; do
+            id=$(jq -er --arg file "$file" '.assets[] | select(.name == $file) | .id' draft.json)
+            [[ "$id" =~ ^[0-9]+$ ]]
+            gh api -H 'Accept: application/octet-stream' "$base/releases/assets/$id" > "$file"
+          done < expected.sha256
+          sha256sum --strict --check expected.sha256
+          sha256sum --strict --check SHA256SUMS.txt
+          if jq -e '.draft' draft.json >/dev/null; then
+            test "$(gh api "$base/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
+            test "$(gh api "$base/git/matching-refs/tags/$TAG" --jq 'length')" = 0
+            test "$(gh api "$release" --jq '.updated_at')" = "$(jq -r '.updated_at' draft.json)"
+            gh api -X PATCH "$release" -F draft=false -f make_latest=true --jq '.html_url'
+          fi
+          test "$(gh api "$base/commits/$TAG" --jq '.sha')" = "$GITHUB_SHA"
+
+      - name: Check anonymous downloads
+        run: |
+          set -euo pipefail
+          mkdir public
+          cd public
+          while read -r hash file; do
+            curl --fail --silent --show-error --location --proto '=https' --retry 5 --retry-all-errors \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$file" -o "$file"
+          done < ../expected.sha256
+          sha256sum --strict --check ../expected.sha256
+          sha256sum --strict --check SHA256SUMS.txt
+          echo "Verified public downloads for $TAG" >> "$GITHUB_STEP_SUMMARY"
